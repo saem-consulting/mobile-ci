@@ -1,0 +1,381 @@
+# iOS release build for a Flutter app: an unsigned compile check, or a signed build archived,
+# exported and uploaded to TestFlight. Called by an app repo, which keeps only the handful of
+# facts that differ between apps.
+#
+#   testflight = false (default): an unsigned release build. It proves the app and its plugins --
+#     the platform plugins especially, the one thing no unit test can reach -- still compile for
+#     a real iOS target. No artifact: an unsigned app cannot be installed.
+#   testflight = true: a signed build uploaded to TestFlight with an App Store Connect API key.
+#
+# The API key lets xcodebuild create and download signing assets itself
+# (-allowProvisioningUpdates), so no distribution certificate or profile is ever kept in a
+# secret. Flutter passes -allowProvisioningUpdates but never the -authenticationKey* parameters
+# and a runner has no Xcode account to fall back on, which is why this drives xcodebuild
+# directly rather than using `flutter build ipa`.
+#
+# THE TESTS RUN ON LINUX. A macOS minute bills at ten times a Linux one, so nothing runs on the
+# macOS runner that a Linux one can do: the ci-check/app-test pair below is the same gate
+# flutter-android-release.yml uses, with the same fallback, and the macOS jobs only build.
+name: Flutter iOS release
+
+on:
+  workflow_call:
+    inputs:
+      flutter-version:
+        description: "Pinned Flutter version; keep in step with the caller's other workflows"
+        type: string
+        required: true
+      app-dir:
+        description: "Flutter app directory, relative to the repository root"
+        type: string
+        default: app
+      testflight:
+        description: "Sign and upload to TestFlight (otherwise an unsigned compile check)"
+        type: boolean
+        default: false
+      runs-on:
+        description: >-
+          macOS runner label. xcode-27 by default, for its Xcode 27 / iOS 27 SDK: Apple requires
+          that SDK for uploads from April 2027 (ITMS-90725), and `macos-latest` is still macOS 26.
+          GitHub ships one major Xcode per macOS image, so macos-latest will not gain Xcode 27.
+        type: string
+        default: xcode-27
+      environment:
+        description: >-
+          Deployment environment for the TestFlight job. Load-bearing where the App Store Connect
+          credentials are environment secrets rather than repository ones: a job that does not
+          name the environment cannot see them. Empty means no environment.
+        type: string
+        default: ""
+      apple-team-id:
+        description: >-
+          Apple Developer Team ID, for callers that keep it in the workflow rather than a secret.
+          It appears in the built app and is not really a secret. The APPLE_TEAM_ID secret wins
+          when both are set.
+        type: string
+        default: ""
+      require-push-production:
+        description: >-
+          Fail unless the exported .ipa carries aps-environment = production. Only for apps that
+          actually use push: an app without the entitlement has no aps-environment at all and
+          would fail this check.
+        type: boolean
+        default: false
+      analyze-args:
+        description: "Extra flutter analyze flags for the fallback test job"
+        type: string
+        default: ""
+      ci-workflow:
+        description: "Workflow whose success for this commit lets the test gate be skipped"
+        type: string
+        default: ci.yml
+      build-number-offset:
+        description: >-
+          Added to the run number to get CFBundleVersion. App Store Connect refuses a build
+          number it has already seen for a version, and GITHUB_RUN_NUMBER restarts at 1 if a
+          workflow is renamed or recreated -- after which no upload is accepted until the number
+          climbs past what Apple has already seen. The offset is the headroom to recover from
+          exactly that: raise it, never lower it.
+        type: number
+        default: 100
+    secrets:
+      APPLE_TEAM_ID:
+        required: false
+      APP_STORE_CONNECT_KEY_ID:
+        required: false
+      APP_STORE_CONNECT_ISSUER_ID:
+        required: false
+      # The private key, base64-encoded. Two names because the apps named it two ways and a
+      # secret is worth less churn than a consistent name; either is accepted.
+      APP_STORE_CONNECT_KEY_P8:
+        required: false
+      APP_STORE_CONNECT_KEY_BASE64:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  # The caller's CI runs these same gates on every push; skip them when they already passed for
+  # this exact commit. On another branch, or with CI still running or failed, they run here --
+  # on Linux, before either macOS job starts.
+  ci-check:
+    name: CI passed for this commit?
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    outputs:
+      passed: ${{ steps.check.outputs.passed }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_WORKFLOW: ${{ inputs.ci-workflow }}
+        run: |
+          RUNS=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$CI_WORKFLOW/runs?head_sha=$GITHUB_SHA&status=success" \
+            --jq '.total_count')
+          if [ "${RUNS:-0}" -gt 0 ]; then
+            echo "CI passed for $GITHUB_SHA: skipping the app tests"
+            echo "passed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No successful CI run for $GITHUB_SHA: running the app tests here"
+            echo "passed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  app-test:
+    name: App tests
+    needs: [ci-check]
+    if: needs.ci-check.outputs.passed != 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ inputs.flutter-version }}
+          cache: true
+      - run: flutter pub get
+        working-directory: ${{ inputs.app-dir }}
+      - run: flutter analyze ${{ inputs.analyze-args }}
+        working-directory: ${{ inputs.app-dir }}
+      - run: flutter test
+        working-directory: ${{ inputs.app-dir }}
+
+  unsigned:
+    name: iOS build (unsigned)
+    needs: [ci-check, app-test]
+    # Runs once the tests passed here, or were skipped because CI already passed them.
+    if: ${{ !cancelled() && !inputs.testflight && needs.ci-check.result == 'success' && (needs.app-test.result == 'success' || needs.app-test.result == 'skipped') }}
+    runs-on: ${{ inputs.runs-on }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ inputs.flutter-version }}
+          cache: true
+      - name: Select Xcode
+        run: |
+          shopt -s nullglob
+          printf '%s\n' /Applications/Xcode*.app
+          # Parsed with shell expansion, not `| head -1`: xcodebuild crashes on SIGPIPE when a
+          # reader closes early, which would fail this step under `pipefail`.
+          current=$(xcodebuild -version)
+          current=${current#Xcode }
+          current=${current%%.*}
+          case "$current" in ''|*[!0-9]*) current=0 ;; esac
+          if [ "$current" -ge 27 ]; then
+            echo "The default Xcode is $current: it builds against the iOS 27 SDK."
+          else
+            # The image's own default is preferred whenever it is 27 or later: on the xcode-27
+            # image that is a GA release, while the newest bundle there may be a release
+            # candidate App Store Connect refuses. Only an older default sends us hunting, and
+            # then bundles *named* beta or RC are skipped -- an alias like Xcode_27.3.app that
+            # points at one cannot be told apart by name, a further reason to prefer the default.
+            newest=""
+            for app in /Applications/Xcode_*.app; do
+              case "$app" in *[Bb]eta*|*Release_Candidate*) continue ;; esac
+              major=${app##*/Xcode_}
+              major=${major%%.*}
+              case "$major" in ''|*[!0-9]*) continue ;; esac
+              if [ "$major" -ge 27 ]; then
+                newest=$(printf '%s\n%s\n' "$newest" "$app" | sort -V | tail -1)
+              fi
+            done
+            if [ -n "$newest" ]; then
+              sudo xcode-select -s "$newest"
+            else
+              # Never fails the build: a missing Xcode 27 is a warning until April 2027.
+              echo "::warning::No Xcode 27 or later on this runner; building with the default SDK"
+            fi
+          fi
+          xcodebuild -version
+      - run: flutter pub get
+        working-directory: ${{ inputs.app-dir }}
+      # Nothing is uploaded from here, so the build number is cosmetic -- but it uses the same
+      # offset as the TestFlight job, because having one job disagree is how the habit breaks.
+      - name: Build
+        working-directory: ${{ inputs.app-dir }}
+        env:
+          OFFSET: ${{ inputs.build-number-offset }}
+        run: flutter build ios --release --no-codesign --build-number="$((GITHUB_RUN_NUMBER + OFFSET))"
+
+  testflight:
+    name: TestFlight upload
+    needs: [ci-check, app-test]
+    if: ${{ !cancelled() && inputs.testflight && needs.ci-check.result == 'success' && (needs.app-test.result == 'success' || needs.app-test.result == 'skipped') }}
+    runs-on: ${{ inputs.runs-on }}
+    environment: ${{ inputs.environment }}
+    env:
+      APP_DIR: ${{ inputs.app-dir }}
+      KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+      ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+      # The secret wins; the input is for callers that keep the Team ID in the workflow.
+      TEAM_ID: ${{ secrets.APPLE_TEAM_ID || inputs.apple-team-id }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ inputs.flutter-version }}
+          cache: true
+
+      # Apple answers a bad credential with a bare 401 on listTeams.action, which says nothing
+      # about which part is wrong. Check the shapes here instead, before the build.
+      - name: Install the App Store Connect API key
+        env:
+          KEY_P8: ${{ secrets.APP_STORE_CONNECT_KEY_P8 }}
+          KEY_BASE64: ${{ secrets.APP_STORE_CONNECT_KEY_BASE64 }}
+        run: |
+          for v in KEY_ID ISSUER_ID TEAM_ID; do
+            if [ -z "${!v}" ]; then echo "::error::Missing secret for $v"; exit 1; fi
+          done
+          KEY_SOURCE=${KEY_P8:-$KEY_BASE64}
+          [ -n "$KEY_SOURCE" ] \
+            || { echo "::error::Missing secret APP_STORE_CONNECT_KEY_P8 (or APP_STORE_CONNECT_KEY_BASE64)."; exit 1; }
+          # ~/.appstoreconnect/private_keys is where both xcodebuild and altool look for it.
+          mkdir -p ~/.appstoreconnect/private_keys
+          KEY="$HOME/.appstoreconnect/private_keys/AuthKey_$KEY_ID.p8"
+          printf '%s' "$KEY_SOURCE" | base64 --decode > "$KEY"
+          chmod 600 "$KEY"
+          grep -q 'BEGIN PRIVATE KEY' <<< "$(head -1 "$KEY")" \
+            || { echo "::error::The key did not decode to a PEM private key: re-run 'base64 -i AuthKey_XXXXXXXXXX.p8' and check for stray whitespace"; exit 1; }
+          grep -qE '^[A-Z0-9]{10}$' <<< "$KEY_ID" \
+            || { echo "::error::APP_STORE_CONNECT_KEY_ID should be 10 characters, got ${#KEY_ID}"; exit 1; }
+          # The Issuer ID is a UUID. A 10-character value means the Team ID was pasted instead.
+          grep -qE '^[0-9a-fA-F-]{36}$' <<< "$ISSUER_ID" \
+            || { echo "::error::APP_STORE_CONNECT_ISSUER_ID should be a UUID from App Store Connect > Users and Access > Integrations, not the Team ID"; exit 1; }
+
+      - name: Select Xcode
+        run: |
+          shopt -s nullglob
+          printf '%s\n' /Applications/Xcode*.app
+          current=$(xcodebuild -version)
+          current=${current#Xcode }
+          current=${current%%.*}
+          case "$current" in ''|*[!0-9]*) current=0 ;; esac
+          if [ "$current" -ge 27 ]; then
+            echo "The default Xcode is $current: it builds against the iOS 27 SDK."
+          else
+            newest=""
+            for app in /Applications/Xcode_*.app; do
+              case "$app" in *[Bb]eta*|*Release_Candidate*) continue ;; esac
+              major=${app##*/Xcode_}
+              major=${major%%.*}
+              case "$major" in ''|*[!0-9]*) continue ;; esac
+              if [ "$major" -ge 27 ]; then
+                newest=$(printf '%s\n%s\n' "$newest" "$app" | sort -V | tail -1)
+              fi
+            done
+            if [ -n "$newest" ]; then
+              sudo xcode-select -s "$newest"
+            else
+              echo "::warning::No Xcode 27 or later on this runner; building with the default SDK"
+            fi
+          fi
+          xcodebuild -version
+
+      - run: flutter pub get
+        working-directory: ${{ inputs.app-dir }}
+
+      - name: Build number
+        env:
+          OFFSET: ${{ inputs.build-number-offset }}
+        run: |
+          echo "BUILD_NUMBER=$((GITHUB_RUN_NUMBER + OFFSET))" >> "$GITHUB_ENV"
+          echo "CFBundleVersion $((GITHUB_RUN_NUMBER + OFFSET))"
+
+      # Generates Generated.xcconfig (version, build number, Flutter paths) and the Dart and
+      # plugin artefacts; xcodebuild then archives the real, signed app.
+      - name: Build the Flutter artefacts
+        working-directory: ${{ inputs.app-dir }}
+        run: flutter build ios --release --no-codesign --build-number="$BUILD_NUMBER"
+
+      - name: Archive
+        working-directory: ${{ inputs.app-dir }}
+        run: |
+          xcodebuild archive \
+            -workspace ios/Runner.xcworkspace \
+            -scheme Runner \
+            -configuration Release \
+            -archivePath "$RUNNER_TEMP/Runner.xcarchive" \
+            -destination "generic/platform=iOS" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$HOME/.appstoreconnect/private_keys/AuthKey_$KEY_ID.p8" \
+            -authenticationKeyID "$KEY_ID" \
+            -authenticationKeyIssuerID "$ISSUER_ID" \
+            DEVELOPMENT_TEAM="$TEAM_ID" \
+            CURRENT_PROJECT_VERSION="$BUILD_NUMBER"
+
+      - name: Export the IPA
+        working-directory: ${{ inputs.app-dir }}
+        run: |
+          cat > "$RUNNER_TEMP/export.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>teamID</key><string>$TEAM_ID</string>
+            <key>signingStyle</key><string>automatic</string>
+            <key>uploadSymbols</key><true/>
+            <key>destination</key><string>export</string>
+          </dict>
+          </plist>
+          PLIST
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/Runner.xcarchive" \
+            -exportPath "$RUNNER_TEMP/ipa" \
+            -exportOptionsPlist "$RUNNER_TEMP/export.plist" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$HOME/.appstoreconnect/private_keys/AuthKey_$KEY_ID.p8" \
+            -authenticationKeyID "$KEY_ID" \
+            -authenticationKeyIssuerID "$ISSUER_ID"
+
+      # The .xcarchive is development-signed; only the export re-signs for distribution. A
+      # regression here would ship a build that is not distribution-signed, or -- where the app
+      # uses push -- one that silently cannot receive it.
+      - name: Verify the IPA is distribution-signed
+        env:
+          REQUIRE_PUSH: ${{ inputs.require-push-production }}
+        run: |
+          IPA=$(find "$RUNNER_TEMP/ipa" -maxdepth 1 -name '*.ipa' | head -1)
+          [ -n "$IPA" ] || { echo "::error::No .ipa was exported"; exit 1; }
+          echo "IPA: $IPA"
+          rm -rf "$RUNNER_TEMP/unpacked" && mkdir -p "$RUNNER_TEMP/unpacked"
+          unzip -q "$IPA" -d "$RUNNER_TEMP/unpacked"
+          ENTS=$(codesign -d --entitlements :- "$RUNNER_TEMP/unpacked/Payload/Runner.app" 2>/dev/null)
+          echo "$ENTS"
+          TASK=$(plutil -extract get-task-allow raw - <<< "$ENTS" 2>/dev/null || echo missing)
+          [ "$TASK" = false ] \
+            || { echo "::error::get-task-allow is '$TASK', expected false: not distribution-signed"; exit 1; }
+          if [ "$REQUIRE_PUSH" = "true" ]; then
+            APS=$(plutil -extract aps-environment raw - <<< "$ENTS" 2>/dev/null || echo missing)
+            [ "$APS" = production ] \
+              || { echo "::error::aps-environment is '$APS', expected production: push would not work"; exit 1; }
+          fi
+
+      # `altool --upload-app -f` with --api-key/--api-issuer is what Xcode 26/27 documents; the
+      # key is found by name in ~/.appstoreconnect/private_keys, one of the paths altool searches.
+      # If a future Xcode drops altool, switch to `xcrun iTMSTransporter`.
+      - name: Upload to TestFlight
+        run: |
+          IPA=$(find "$RUNNER_TEMP/ipa" -maxdepth 1 -name '*.ipa' | head -1)
+          xcrun altool --upload-app -f "$IPA" --type ios \
+            --api-key "$KEY_ID" --api-issuer "$ISSUER_ID"
+
+      # The key does not outlive the step that needed it -- and `always()`, because a failed
+      # upload is exactly when it is still lying around.
+      - name: Forget the key
+        if: always()
+        run: rm -f "$HOME/.appstoreconnect/private_keys/AuthKey_$KEY_ID.p8"
+
+      - name: Summary
+        if: always()
+        run: |
+          VERSION=$(sed -n 's/^version: *\([^+]*\)+.*/\1/p' "$APP_DIR/pubspec.yaml")
+          {
+            echo "### iOS $VERSION (${BUILD_NUMBER:-?})"
+            echo
+            echo "Processing in App Store Connect takes a few minutes before the build appears in TestFlight."
+          } >> "$GITHUB_STEP_SUMMARY"

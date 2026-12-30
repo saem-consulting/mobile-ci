@@ -56,16 +56,24 @@ sax-tutor moved into the organisation.
 * **Callers pin a moving major tag, `@v1`.** Compatible changes move `v1` and reach every app on
   its next release; a breaking change gets `v2` and each app moves when it is ready. A change can
   be proven on one app by pointing it at a commit before `v1` moves.
-* **Android first.** `ios.yml` (203, 215 and 182 lines, and more divergent — sax-tutor runs on
-  `xcode-27` where the others use `macos-latest`) comes next, and the `ci.yml` files stay as they
-  are: those genuinely differ, one running a fourteen-package matrix and two deploying a service.
+* **Android first, then iOS.** Both are now here. The `ci.yml` files stay as they are: those
+  genuinely differ, one running a fourteen-package matrix and two deploying a service.
+* **iOS builds on `xcode-27` everywhere.** sax-tutor already did, and its TestFlight upload on
+  that image is proven (run 51667314732, 2026-12-24); the other two were on `macos-latest`, which
+  is macOS 26 and will not gain Xcode 27, and pour-amour's workflow carried a note that it would
+  have to be pinned forward before April 2027 for Apple's ITMS-90725. Standardising on `xcode-27`
+  is that pinning, done once.
+* **The iOS tests move to Linux.** sax-tutor ran `flutter test` on the macOS runner, which bills
+  at ten times the Linux rate; it now uses the same `ci-check`/`app-test` pair as the others, so
+  the macOS jobs only build. sdhanbit gains the `ci-check` skip it did not have.
 
 ## Consequences
 * An improvement is made once. The Play upload, the certificate gate and the manifest audit are
   now available to all three apps instead of one or two.
 * A bad change to `v1` can break three release pipelines at once. That is what pinning buys back:
   `v1` only moves after a change has built green on one app.
-* The three apps' `android.yml` fell from 392, 143 and 320 lines to roughly 100 each, and what is
+* The three apps' `ios.yml` fell from 203, 215 and 182 lines to roughly 40 each, and their
+  `android.yml` from 392, 143 and 320 lines to roughly 100 each, and what is
   left is the differences — which is the point, and makes a drift like 3.50.1-versus-3.50.0 visible
   as two lines next to each other rather than buried in two 300-line files.
 * A reusable workflow cannot see the caller's workflow-level `env`, so `FLUTTER_VERSION` and the

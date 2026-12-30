@@ -19,6 +19,7 @@ in the app repository and is passed in at call time.
 | Workflow | What it does |
 |---|---|
 | `.github/workflows/flutter-android-release.yml` | Android APK + App Bundle, signature verification, GitHub Release, optional Google Play upload |
+| `.github/workflows/flutter-ios-release.yml` | iOS unsigned compile check, or archive, export and TestFlight upload |
 
 ## Use it
 

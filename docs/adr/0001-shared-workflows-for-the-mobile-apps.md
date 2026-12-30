@@ -2,7 +2,7 @@
 
 * Status: Accepted (2026-12-30)
 * Date: 2026-12-30
-* Related: pour-amour ADR-0061, sax-tutor ADR-0047, sdhanbit ADR 0042 (each app's adoption)
+* Related: pour-amour ADR-0062, sax-tutor ADR-0047, sdhanbit ADR 0042 (each app's adoption)
 
 ## Context
 Three Flutter apps — pour-amour, sax-tutor, sdhanbit-mobile — each build Android and iOS release

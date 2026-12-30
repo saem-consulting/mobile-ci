@@ -1,0 +1,23 @@
+# actionlint over every workflow here, which also shellchecks the embedded run: scripts.
+# A broken workflow in this repository breaks three apps' releases, so it is checked on
+# every push rather than when one of them next tries to build.
+name: Lint
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  actionlint:
+    name: actionlint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: actionlint
+        run: |
+          bash <(curl -sS https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash)
+          ./actionlint -color

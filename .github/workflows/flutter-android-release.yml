@@ -1,0 +1,466 @@
+# Android release build for a Flutter app: APK + App Bundle, a GitHub Release, and
+# optionally an upload to a Google Play testing track. Called by an app repo, which
+# keeps only the handful of facts that differ between apps.
+#
+#   signed = true (default): signs with the upload key from the caller's secrets and
+#     publishes a Release "Android <version> (<build>)", tagged android-<version>-<build>.
+#   signed = false: builds with the debug key and publishes it as a prerelease tagged
+#     android-<version>-<build>-debug. Installable for testing, never shippable, and
+#     needs no secrets -- which is what makes it useful before an upload key exists.
+#
+#   play-track (default none): with `internal` named, the signed .aab also goes to that
+#     Google Play testing track and is rolled out. Needs signed = true, a run off main,
+#     and PLAY_SERVICE_ACCOUNT_JSON.
+#     PRODUCTION IS NOT A TRACK HERE. A release reaches production by being PROMOTED in
+#     the console from the internal build that was tested -- the same bundle and version
+#     code, never a second build. The service account is granted testing tracks only, so
+#     it cannot reach production users even if this input were widened.
+#     THE FIRST RELEASE CANNOT GO THIS WAY -- the Play API cannot create an app or its
+#     first release, so until an internal-testing release exists in the console it fails.
+#
+# RELEASE NOTES ARE THE CALLER'S. Each app writes its notes in its own shape -- a tagged
+# file, a plain one, a long document with a store extract -- so this workflow renders
+# nothing. The caller passes `release-notes` already in the form Play's API wants and it
+# is forwarded as supplied; `release-body` is written into the GitHub Release as it
+# stands. The only thing checked here is that the array parses, because a malformed one
+# would otherwise surface after the build rather than before it.
+#
+# Both paths publish a Release rather than a workflow artifact: Release assets do not
+# count against the 0.5 GB of Actions storage, and an artifact expires while a Release
+# stays put.
+name: Flutter Android release
+
+on:
+  workflow_call:
+    inputs:
+      artifact-name:
+        description: "Basename for the published assets, e.g. sax-tutor-1.6.0-108.apk"
+        type: string
+        required: true
+      flutter-version:
+        description: "Pinned Flutter version; keep in step with the caller's other workflows"
+        type: string
+        required: true
+      app-dir:
+        description: "Flutter app directory, relative to the repository root"
+        type: string
+        default: app
+      java-version:
+        type: string
+        default: "25"
+      signed:
+        description: "Sign with the upload key (otherwise debug-signed)"
+        type: boolean
+        default: true
+      play-track:
+        description: "Google Play testing track to upload to, or none"
+        type: string
+        default: none
+      package-name:
+        description: >-
+          Application id. Required of every caller, not only the ones uploading today: an app
+          built here is expected to be able to reach a Play track, and an app that cannot is a
+          gap to close rather than a configuration to support.
+        type: string
+        required: true
+      release-notes:
+        description: >-
+          Play releaseNotes array as JSON, rendered by the caller and forwarded as
+          supplied: [{"language":"en-US","text":"…"}]. Empty means no "What's new".
+        type: string
+        default: ""
+      release-body:
+        description: >-
+          Markdown for the GitHub Release body, rendered by the caller and written out
+          below a provenance headline exactly as supplied.
+        type: string
+        default: ""
+      release-cert-sha256:
+        description: >-
+          Expected SHA-256 fingerprint of the release certificate, lowercase and without
+          colons. Public, so a repository variable rather than a secret. Empty only
+          reports what it saw, so the gate can be adopted before the key exists.
+        type: string
+        default: ""
+      analyze-args:
+        description: "Extra flutter analyze flags for the fallback test job"
+        type: string
+        default: ""
+      ci-workflow:
+        description: "Workflow whose success for this commit lets the test gate be skipped"
+        type: string
+        default: ci.yml
+      build-number-offset:
+        description: >-
+          Added to the run number to get the versionCode. Play demands a strictly
+          increasing versionCode forever and GITHUB_RUN_NUMBER restarts at 1 if a
+          workflow is renamed or recreated, which would reject every later upload with no
+          way back. The offset buys room to recover from exactly that: raise it, never
+          lower it.
+        type: number
+        default: 100
+      forbidden-permissions:
+        description: >-
+          Space-separated permissions that must NOT appear in the release manifest, so a
+          Data safety declaration stays checkable rather than claimed, e.g.
+          "android.permission.INTERNET com.google.android.gms.permission.AD_ID".
+        type: string
+        default: ""
+      require-no-hardware-features:
+        description: >-
+          Fail if aapt2 reports a required <uses-feature> implied from a permission.
+          BLUETOOTH plus BLUETOOTH_ADMIN implies android.hardware.bluetooth as REQUIRED,
+          which has Play filter the listing to devices that have it -- and that appears
+          nowhere in the manifest, only in a badging dump of a built APK.
+        type: boolean
+        default: false
+    secrets:
+      # Not marked required: the signed = false path exists so an app can build before its
+      # upload key does. Everything else is required in practice, and the preflight step says
+      # which one is missing rather than failing nine minutes in.
+      ANDROID_KEYSTORE_BASE64:
+        required: false
+      ANDROID_KEYSTORE_PASSWORD:
+        required: false
+      ANDROID_KEY_ALIAS:
+        required: false
+      ANDROID_KEY_PASSWORD:
+        required: false
+      PLAY_SERVICE_ACCOUNT_JSON:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  # The caller's CI runs these same gates on every push; skip them here when they already
+  # passed for this exact commit. On another branch, or with CI still running or failed,
+  # they run here.
+  ci-check:
+    name: CI passed for this commit?
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    outputs:
+      passed: ${{ steps.check.outputs.passed }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_WORKFLOW: ${{ inputs.ci-workflow }}
+        run: |
+          RUNS=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$CI_WORKFLOW/runs?head_sha=$GITHUB_SHA&status=success" \
+            --jq '.total_count')
+          if [ "${RUNS:-0}" -gt 0 ]; then
+            echo "CI passed for $GITHUB_SHA: skipping the app tests"
+            echo "passed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No successful CI run for $GITHUB_SHA: running the app tests here"
+            echo "passed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  app-test:
+    name: App tests
+    needs: [ci-check]
+    if: needs.ci-check.outputs.passed != 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ inputs.flutter-version }}
+          cache: true
+      - run: flutter pub get
+        working-directory: ${{ inputs.app-dir }}
+      - run: flutter analyze ${{ inputs.analyze-args }}
+        working-directory: ${{ inputs.app-dir }}
+      - run: flutter test
+        working-directory: ${{ inputs.app-dir }}
+
+  android:
+    name: Android APK + App Bundle
+    needs: [ci-check, app-test]
+    # Runs once the tests passed here, or were skipped because CI already passed them.
+    if: ${{ !cancelled() && needs.ci-check.result == 'success' && (needs.app-test.result == 'success' || needs.app-test.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the Release and its tag
+    env:
+      APP_DIR: ${{ inputs.app-dir }}
+      ARTIFACT: ${{ inputs.artifact-name }}
+      TRACK: ${{ inputs.play-track }}
+      SIGNED: ${{ inputs.signed }}
+      PACKAGE_NAME: ${{ inputs.package-name }}
+    steps:
+      # Before the twenty minutes of build, not after: a publish that was never going to
+      # be allowed should say so immediately. A debug-signed bundle is one Play refuses
+      # anyway, and a branch build is not a release candidate.
+      - name: Publishing is allowed?
+        if: ${{ inputs.play-track != 'none' }}
+        env:
+          KEY_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+          NOTES: ${{ inputs.release-notes }}
+        run: |
+          [ "$SIGNED" = "true" ] \
+            || { echo "::error::play-track needs signed = true."; exit 1; }
+          [ "$GITHUB_REF" = refs/heads/main ] \
+            || { echo "::error::Publishing to Play runs from main only; this is $GITHUB_REF."; exit 1; }
+          [ -n "$KEY_JSON" ] \
+            || { echo "::error::Missing secret PLAY_SERVICE_ACCOUNT_JSON."; exit 1; }
+          # Forwarded as supplied -- but a malformed array would fail the Play edit after
+          # the build, and the whole point of this step is to fail before it.
+          if [ -n "$NOTES" ]; then
+            printf '%s' "$NOTES" | jq -e 'type == "array" and all(.[]; has("language") and has("text"))' > /dev/null \
+              || { echo "::error::release-notes is not a [{language, text}] array."; exit 1; }
+            printf '%s' "$NOTES" | jq -r '.[] | "\(.language): \(.text | length) characters"'
+          else
+            echo "::warning::No release-notes; the $TRACK release will have no \"What's new\"."
+          fi
+          echo "Will upload to the $TRACK track."
+
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: ${{ inputs.java-version }}
+          # Gradle dependencies and wrapper; plugin versions in pubspec.lock bring their own.
+          cache: gradle
+          cache-dependency-path: |
+            ${{ inputs.app-dir }}/android/*.gradle*
+            ${{ inputs.app-dir }}/android/gradle/wrapper/gradle-wrapper.properties
+            ${{ inputs.app-dir }}/pubspec.lock
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ inputs.flutter-version }}
+          cache: true
+      - run: flutter pub get
+        working-directory: ${{ inputs.app-dir }}
+
+      # Writes android/key.properties, which build.gradle.kts reads; without it the
+      # release build falls back to the debug key, which is the unsigned path above.
+      - name: Restore the upload key
+        if: ${{ inputs.signed }}
+        working-directory: ${{ inputs.app-dir }}
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          for v in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+            if [ -z "${!v}" ]; then
+              echo "::error::Missing secret ANDROID_$v. Create it, or re-run with signed = false."
+              exit 1
+            fi
+          done
+          echo "$KEYSTORE_BASE64" | base64 --decode > android/app/upload-keystore.jks
+          printf 'storePassword=%s\nkeyPassword=%s\nkeyAlias=%s\nstoreFile=upload-keystore.jks\n' \
+            "$KEYSTORE_PASSWORD" "$KEY_PASSWORD" "$KEY_ALIAS" > android/key.properties
+
+      - name: Version and build number
+        env:
+          OFFSET: ${{ inputs.build-number-offset }}
+        run: |
+          VERSION=$(sed -n 's/^version: *\([^+]*\)+.*/\1/p' "$APP_DIR/pubspec.yaml")
+          [ -n "$VERSION" ] || { echo "::error::No version in $APP_DIR/pubspec.yaml"; exit 1; }
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "BUILD_NUMBER=$((GITHUB_RUN_NUMBER + OFFSET))" >> "$GITHUB_ENV"
+          echo "versionName $VERSION, versionCode $((GITHUB_RUN_NUMBER + OFFSET))"
+
+      - name: Build
+        working-directory: ${{ inputs.app-dir }}
+        run: |
+          flutter build apk --release --build-number="$BUILD_NUMBER"
+          if [ "$SIGNED" = "true" ]; then
+            flutter build appbundle --release --build-number="$BUILD_NUMBER"
+          fi
+
+      - name: Manifest declares what the store listing promises
+        if: ${{ inputs.require-no-hardware-features || inputs.forbidden-permissions != '' }}
+        working-directory: ${{ inputs.app-dir }}
+        env:
+          NO_FEATURES: ${{ inputs.require-no-hardware-features }}
+          FORBIDDEN: ${{ inputs.forbidden-permissions }}
+        run: |
+          AAPT=$(printf '%s\n' "$ANDROID_HOME"/build-tools/*/aapt2 | sort -V | tail -1)
+          BADGING=$("$AAPT" dump badging build/app/outputs/flutter-apk/app-release.apk)
+          if [ "$NO_FEATURES" = "true" ]; then
+            # faketouch is implied for every app, cannot be declared away, and filters nothing.
+            IMPLIED=$(sed -n "s/.*uses-implied-feature: name='\([^']*\)'.*/\1/p" <<< "$BADGING" \
+              | grep -v '^android.hardware.faketouch$' || true)
+            if [ -n "$IMPLIED" ]; then
+              echo "::error::Required hardware features implied from permissions: $(echo "$IMPLIED" | tr '\n' ' ')"
+              echo 'Declare each as <uses-feature android:required="false" /> in AndroidManifest.xml.'
+              exit 1
+            fi
+            echo "No required hardware features."
+          fi
+          for perm in $FORBIDDEN; do
+            if grep -q "uses-permission: name='$perm'" <<< "$BADGING"; then
+              echo "::error::$perm is in the release manifest; the Play declarations say otherwise."
+              exit 1
+            fi
+          done
+          [ -z "$FORBIDDEN" ] || echo "None of: $FORBIDDEN"
+
+      - name: Verify the signing certificate
+        if: ${{ inputs.signed }}
+        working-directory: ${{ inputs.app-dir }}
+        env:
+          EXPECTED: ${{ inputs.release-cert-sha256 }}
+        run: |
+          # Newest build-tools wins; a plain glob rather than `ls`, which shellcheck objects to.
+          APKSIGNER=$(printf '%s\n' "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          APK_CERT=$("$APKSIGNER" verify --print-certs build/app/outputs/flutter-apk/app-release.apk \
+            | sed -n 's/.*certificate SHA-256 digest: //p' | head -1)
+          AAB_CERT=$(keytool -printcert -jarfile build/app/outputs/bundle/release/app-release.aab \
+            | sed -n 's/^[[:space:]]*SHA256: //p' | head -1 | tr -d ':' | tr '[:upper:]' '[:lower:]')
+          echo "APK cert SHA-256: $APK_CERT"
+          echo "AAB cert SHA-256: $AAB_CERT"
+          if [ -z "$EXPECTED" ]; then
+            echo "::warning::No release-cert-sha256, so the certificate was not checked."
+            exit 0
+          fi
+          fail() { echo "::error::$1 signed with $2, expected $EXPECTED"; exit 1; }
+          [ "$APK_CERT" = "$EXPECTED" ] || fail APK "$APK_CERT"
+          [ "$AAB_CERT" = "$EXPECTED" ] || fail AAB "$AAB_CERT"
+
+      # One step for both paths. A debug-signed build is ALWAYS a prerelease, so it can
+      # never sit at the top of the releases page looking shippable, and its tag carries
+      # -debug so the two kinds cannot be confused by name either.
+      - name: Publish the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BODY: ${{ inputs.release-body }}
+        run: |
+          NAME="$ARTIFACT-$VERSION-$BUILD_NUMBER"
+          cp "$APP_DIR/build/app/outputs/flutter-apk/app-release.apk" "$NAME.apk"
+          ASSETS=("$NAME.apk")
+          FLAGS=()
+          if [ "$SIGNED" = "true" ]; then
+            cp "$APP_DIR/build/app/outputs/bundle/release/app-release.aab" "$NAME.aab"
+            ASSETS+=("$NAME.aab")
+            TAG="android-$VERSION-$BUILD_NUMBER"
+            TITLE="Android $VERSION ($BUILD_NUMBER)"
+            if [ "$TRACK" = none ]; then
+              HEADLINE="Upload the .aab to Google Play; the .apk installs directly."
+            else
+              HEADLINE="Uploaded to the Google Play **$TRACK** track. The .apk installs directly."
+            fi
+            # A build off a branch is not a release candidate.
+            [ "$GITHUB_REF" = refs/heads/main ] || FLAGS+=(--prerelease)
+          else
+            TAG="android-$VERSION-$BUILD_NUMBER-debug"
+            TITLE="Android $VERSION ($BUILD_NUMBER) - debug-signed"
+            HEADLINE="**Debug-signed: for testing only.** It installs directly, but Google Play rejects it and it cannot upgrade a release-signed install."
+            FLAGS+=(--prerelease)
+          fi
+          # The body is the caller's, copied as it stands.
+          { echo "$HEADLINE"
+            echo
+            echo "Built from $GITHUB_SHA by run $GITHUB_RUN_ID."
+            echo
+            if [ -n "$BODY" ]; then
+              printf '%s\n' "$BODY"
+            else
+              echo "No release notes were supplied for this build."
+              echo "::warning::No release-body was supplied."
+            fi
+          } > release-body.md
+          gh release create "$TAG" "${ASSETS[@]}" \
+            --target "$GITHUB_SHA" --title "$TITLE" \
+            --notes-file release-body.md "${FLAGS[@]}"
+
+      # Four calls against the Play Developer Publishing API -- create an edit, upload the
+      # bundle, point the track at it, commit -- with curl, openssl and jq, all of which
+      # the runner already has. A third-party action would be an audited dependency at the
+      # one step holding a credential that can ship to every user.
+      #
+      # This runs AFTER the GitHub Release on purpose: Play will not give back the .aab it
+      # holds, so the Release asset stays the only copy of the artefact whose certificate
+      # was actually verified above.
+      - name: Upload to Google Play
+        if: ${{ inputs.play-track != 'none' }}
+        env:
+          KEY_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+          NOTES: ${{ inputs.release-notes }}
+        run: |
+          set -euo pipefail
+          API="https://androidpublisher.googleapis.com/androidpublisher/v3/applications/$PACKAGE_NAME"
+          UPLOAD="https://androidpublisher.googleapis.com/upload/androidpublisher/v3/applications/$PACKAGE_NAME"
+          KEY_FILE="$RUNNER_TEMP/play-sa.json"
+          PEM="$RUNNER_TEMP/play-sa.pem"
+          printf '%s' "$KEY_JSON" > "$KEY_FILE"
+          jq -r .private_key "$KEY_FILE" > "$PEM"
+          SA_EMAIL=$(jq -r .client_email "$KEY_FILE")
+          echo "Service account: $SA_EMAIL"
+
+          # A service-account JWT, base64url throughout: openssl emits standard base64.
+          b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+          IAT=$(date +%s)
+          HEADER=$(printf '{"alg":"RS256","typ":"JWT"}' | b64url)
+          CLAIM=$(jq -nc --arg iss "$SA_EMAIL" --argjson iat "$IAT" --argjson exp "$((IAT + 3600))" \
+            '{iss: $iss, scope: "https://www.googleapis.com/auth/androidpublisher",
+              aud: "https://oauth2.googleapis.com/token", iat: $iat, exp: $exp}' | b64url)
+          SIG=$(printf '%s.%s' "$HEADER" "$CLAIM" | openssl dgst -sha256 -sign "$PEM" -binary | b64url)
+          TOKEN=$(curl -sS --fail-with-body -X POST https://oauth2.googleapis.com/token \
+            -d grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer \
+            -d "assertion=$HEADER.$CLAIM.$SIG" | jq -er .access_token)
+          AUTH=(-H "Authorization: Bearer $TOKEN")
+
+          # internal testing rolls out. The draft branch is kept because that is a one-line
+          # change, and a silent rollout to a wider track would not be.
+          if [ "$TRACK" = internal ]; then STATUS=completed; else STATUS=draft; fi
+
+          EDIT=$(curl -sS --fail-with-body -X POST "$API/edits" "${AUTH[@]}" \
+            -H 'Content-Length: 0' | jq -er .id)
+          echo "Edit $EDIT"
+
+          AAB="$ARTIFACT-$VERSION-$BUILD_NUMBER.aab"
+          UPLOADED=$(curl -sS --fail-with-body -X POST \
+            "$UPLOAD/edits/$EDIT/bundles?uploadType=media" "${AUTH[@]}" \
+            -H 'Content-Type: application/octet-stream' --data-binary "@$AAB" \
+            | jq -er .versionCode)
+          # The API reports what it read out of the bundle. If that is not the number this
+          # run built, something other than this build is about to be shipped.
+          [ "$UPLOADED" = "$BUILD_NUMBER" ] \
+            || { echo "::error::Play read versionCode $UPLOADED, this run built $BUILD_NUMBER."; exit 1; }
+          echo "Uploaded versionCode $UPLOADED"
+
+          # The caller's array, forwarded as supplied.
+          printf '%s' "${NOTES:-[]}" > "$RUNNER_TEMP/notes.json"
+          jq -nc --arg track "$TRACK" --arg name "$VERSION ($BUILD_NUMBER)" \
+            --arg vc "$BUILD_NUMBER" --arg status "$STATUS" \
+            --slurpfile notes "$RUNNER_TEMP/notes.json" \
+            '{track: $track, releases: [{name: $name, versionCodes: [$vc], status: $status}
+              + (if ($notes[0] | length) == 0 then {} else {releaseNotes: $notes[0]} end)]}' \
+            > "$RUNNER_TEMP/track.json"
+          curl -sS --fail-with-body -X PUT "$API/edits/$EDIT/tracks/$TRACK" "${AUTH[@]}" \
+            -H 'Content-Type: application/json' --data-binary "@$RUNNER_TEMP/track.json" > /dev/null
+
+          curl -sS --fail-with-body -X POST "$API/edits/$EDIT:commit" "${AUTH[@]}" \
+            -H 'Content-Length: 0' > /dev/null
+          echo "Committed: $VERSION ($BUILD_NUMBER) is $STATUS on the $TRACK track."
+
+      # The one credential here can ship to every user, so it does not outlive the step
+      # that needed it -- and `always()`, because a failed upload is exactly when it is
+      # still lying around.
+      - name: Shred the service-account key
+        if: ${{ always() && inputs.play-track != 'none' }}
+        run: rm -f "$RUNNER_TEMP/play-sa.json" "$RUNNER_TEMP/play-sa.pem" "$RUNNER_TEMP/track.json"
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### Android ${VERSION:-?} (${BUILD_NUMBER:-?})"
+            echo
+            if [ "$TRACK" = none ]; then
+              echo "Not uploaded to Play. Re-run with \`play_track = internal\` to publish."
+            else
+              echo "Uploaded to the **$TRACK** track. Try it on a handset, then promote it to"
+              echo "production in the Play Console -- same bundle, same versionCode."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

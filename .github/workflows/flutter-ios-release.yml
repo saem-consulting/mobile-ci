@@ -7,11 +7,14 @@
 #     a real iOS target. No artifact: an unsigned app cannot be installed.
 #   testflight = true: a signed build uploaded to TestFlight with an App Store Connect API key.
 #
-# The API key lets xcodebuild create and download signing assets itself
-# (-allowProvisioningUpdates), so no distribution certificate or profile is ever kept in a
-# secret. Flutter passes -allowProvisioningUpdates but never the -authenticationKey* parameters
-# and a runner has no Xcode account to fall back on, which is why this drives xcodebuild
-# directly rather than using `flutter build ipa`.
+# Signing takes one of two paths. With a certificate and profile in secrets it signs manually
+# from those, calling Apple for nothing (ADR-0002); without them it falls back to letting
+# xcodebuild mint assets through the App Store Connect API key (-allowProvisioningUpdates),
+# which costs one certificate per run against a capped membership -- so a caller that keeps a
+# certificate should set require-stored-signing and refuse that fallback. Either way, Flutter
+# passes -allowProvisioningUpdates but never the -authenticationKey* parameters and a runner has
+# no Xcode account to fall back on, which is why this drives xcodebuild directly rather than
+# using `flutter build ipa`.
 #
 # THE TESTS RUN ON LINUX. A macOS minute bills at ten times a Linux one, so nothing runs on the
 # macOS runner that a Linux one can do: the ci-check/app-test pair below is the same gate
@@ -61,6 +64,16 @@ on:
           would fail this check.
         type: boolean
         default: false
+      require-stored-signing:
+        description: >-
+          Fail unless APPLE_DISTRIBUTION_CERT_P12 is present, instead of falling back to
+          automatic signing. Set it in every caller that keeps a stored certificate. Without it,
+          a certificate that goes missing -- a deleted secret, an environment the job does not
+          name, an organisation secret a private repo on the Free plan cannot read -- is not an
+          error but a silent return to asking Apple to mint one per run, which is green until
+          the per-membership cap is reached. Build 115 of pour-amour did exactly that.
+        type: boolean
+        default: false
       analyze-args:
         description: "Extra flutter analyze flags for the fallback test job"
         type: string
@@ -90,6 +103,14 @@ on:
       APP_STORE_CONNECT_KEY_P8:
         required: false
       APP_STORE_CONNECT_KEY_BASE64:
+        required: false
+      # The stored signing assets (ADR-0002). Optional: a caller without them signs
+      # automatically, unless it sets require-stored-signing (ADR-0003).
+      APPLE_DISTRIBUTION_CERT_P12:
+        required: false
+      APPLE_DISTRIBUTION_CERT_PASSWORD:
+        required: false
+      APPLE_PROVISIONING_PROFILE:
         required: false
 
 permissions:
@@ -253,32 +274,46 @@ jobs:
       # died on exactly that.
       #
       # So: if a certificate is stored, import it and sign MANUALLY, with no call to Apple at all.
-      # Driven by the presence of the secret rather than by an input, so the callers that have no
-      # certificate (sdhanbit-mobile, hancheck) keep today's automatic signing untouched.
+      # Which mode a run takes is driven by the presence of the secret, so a caller with no
+      # certificate (sax-tutor) keeps today's automatic signing untouched. A caller that DOES
+      # keep one says so with require-stored-signing, because otherwise losing the secret is
+      # indistinguishable from never having had it -- see that input.
       - name: Import the signing assets
         env:
           CERT_P12: ${{ secrets.APPLE_DISTRIBUTION_CERT_P12 }}
           CERT_PASSWORD: ${{ secrets.APPLE_DISTRIBUTION_CERT_PASSWORD }}
           PROFILE: ${{ secrets.APPLE_PROVISIONING_PROFILE }}
+          REQUIRE_STORED: ${{ inputs.require-stored-signing }}
         run: |
           if [ -z "$CERT_P12" ]; then
+            if [ "$REQUIRE_STORED" = true ]; then
+              echo "::error::require-stored-signing is set but APPLE_DISTRIBUTION_CERT_P12 is empty."
+              echo "::error::Signing automatically from here would ask Apple to mint a certificate"
+              echo "::error::per run and eventually wedge every app on this membership (ADR-0003)."
+              echo "Check the secret still exists AND is readable from this job: an environment"
+              echo "secret needs the job to name that environment, and an organisation secret"
+              echo "does not reach a private repository on the Free plan at all."
+              exit 1
+            fi
             echo "No APPLE_DISTRIBUTION_CERT_P12: signing automatically, and Apple is asked to"
             echo "mint the signing assets. See ADR-0068 for why that runs out."
             echo "SIGNING_MODE=automatic" >> "$GITHUB_ENV"
             exit 0
           fi
-          for v in CERT_PASSWORD PROFILE; do
-            if [ -z "${!v}" ]; then
-              echo "::error::APPLE_DISTRIBUTION_CERT_P12 is set but $v is not: manual signing needs all three"
-              exit 1
-            fi
-          done
+          # Named by secret, not by the local variable: the reader has to go and look at a
+          # secret list, where "CERT_PASSWORD" does not appear.
+          [ -n "$CERT_PASSWORD" ] || MISSING="APPLE_DISTRIBUTION_CERT_PASSWORD"
+          [ -n "$PROFILE" ] || MISSING="${MISSING:+$MISSING and }APPLE_PROVISIONING_PROFILE"
+          if [ -n "${MISSING:-}" ]; then
+            echo "::error::Manual signing needs all three secrets; missing: $MISSING"
+            exit 1
+          fi
 
           CERT="$RUNNER_TEMP/signing.p12"
           printf '%s' "$CERT_P12" | base64 --decode > "$CERT"
           # A .p12 is DER; a base64 secret with stray whitespace decodes to something else
           # entirely, and `security import` reports that as an unhelpful -25294.
-          file "$CERT" | grep -qi 'data\|PKCS' \
+          grep -qi 'data\|PKCS' <<< "$(file "$CERT")" \
             || { echo "::error::APPLE_DISTRIBUTION_CERT_P12 did not decode to a .p12: re-run 'base64 -i cert.p12'"; exit 1; }
 
           # A keychain of its own, in RUNNER_TEMP, deleted by "Forget the signing assets". A
@@ -302,7 +337,12 @@ jobs:
             -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" > /dev/null
           # Prepend rather than replace: dropping the system keychain loses the Apple roots that
           # chain the certificate, and the identity then does not appear at all.
-          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          OLD_KEYCHAINS=()
+          while IFS= read -r k; do
+            k=$(sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//' <<< "$k")
+            [ -n "$k" ] && OLD_KEYCHAINS+=("$k")
+          done < <(security list-keychains -d user)
+          security list-keychains -d user -s "$KEYCHAIN" "${OLD_KEYCHAINS[@]}"
 
           IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN" \
             | sed -n 's/.*"\(Apple Distribution[^"]*\)".*/\1/p' | head -1)
@@ -326,6 +366,20 @@ jobs:
           PROFILE_BUNDLE_ID=${APP_ID#*.}
           EXPIRES=$(/usr/libexec/PlistBuddy -c 'Print :ExpirationDate' "$RUNNER_TEMP/profile.plist")
           echo "Profile: $PROFILE_NAME ($PROFILE_UUID) for $PROFILE_BUNDLE_ID, expires $EXPIRES"
+          # One certificate now covers three apps, each with its own profile, so the profile in
+          # this repo's secret can be another app's. Caught here by name rather than later as an
+          # xcodebuild failure that blames the signing identity.
+          PBXPROJ="$APP_DIR/ios/Runner.xcodeproj/project.pbxproj"
+          if [ -f "$PBXPROJ" ]; then
+            if ! grep -q "PRODUCT_BUNDLE_IDENTIFIER = $PROFILE_BUNDLE_ID;" "$PBXPROJ"; then
+              echo "::error::Profile '$PROFILE_NAME' is for $PROFILE_BUNDLE_ID, which this app does not build:"
+              grep -o 'PRODUCT_BUNDLE_IDENTIFIER = [^;]*' "$PBXPROJ" | sort -u
+              echo "::error::APPLE_PROVISIONING_PROFILE is probably another app's."
+              exit 1
+            fi
+          else
+            echo "::warning::No $PBXPROJ, so the profile's bundle id was not checked against the app"
+          fi
           # Expiry is the failure this design trades for the certificate cap, so it is said out
           # loud on every run rather than discovered as a red build in twelve months.
           echo "::notice::Signing profile '$PROFILE_NAME' expires $EXPIRES"

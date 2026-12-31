@@ -25,9 +25,11 @@ error: Choose a certificate to revoke. Your account has reached the maximum
 error: No profiles for 'com.saemconsulting.pouramour' were found ...
 ```
 
-The second error is a consequence of the first: no certificate, so no profile. No TestFlight
-upload had ever succeeded from this workflow — the one green iOS run was dispatched with
-`testflight = false`, which skips the job entirely.
+The second error is a consequence of the first: no certificate, so no profile.
+
+Builds 102-107 had uploaded to TestFlight perfectly well, 26-28 December. That is the point: the
+workflow was not misconfigured, it was **spending a finite resource per run**, and a design that
+does that looks correct for exactly as long as the resource lasts.
 
 Revoking a certificate buys **one** further run. The cap is not the defect; consuming a
 certificate per build is.

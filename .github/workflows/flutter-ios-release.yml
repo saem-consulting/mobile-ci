@@ -403,12 +403,25 @@ jobs:
             -destination "generic/platform=iOS"
           )
           if [ "$SIGNING_MODE" = manual ]; then
-            ARGS+=(
-              CODE_SIGN_STYLE=Manual
-              CODE_SIGN_IDENTITY="$SIGNING_IDENTITY"
-              PROVISIONING_PROFILE_SPECIFIER="$PROFILE_UUID"
-              OTHER_CODE_SIGN_FLAGS="--keychain $SIGNING_KEYCHAIN"
-            )
+            # NOT on the command line: an xcodebuild setting applies to EVERY target in the
+            # graph, and Flutter's Swift Package Manager resource bundles (wakelock_plus,
+            # package_info_plus, url_launcher_ios) are not signable products -- they fail the
+            # build with "does not support provisioning profiles". ios/Flutter/Release.xcconfig
+            # is the Runner target's own base configuration and nothing else references it, so
+            # settings written there reach the app and no package. A target xcconfig also
+            # outranks the project-level CODE_SIGN_IDENTITY that the stock Flutter template sets
+            # to "iPhone Developer" -- which is what asked for a development profile to begin
+            # with, and what filled the certificate cap.
+            {
+              echo ""
+              echo "// Added by flutter-ios-release.yml for this build only; see ADR-0002."
+              echo "CODE_SIGN_STYLE = Manual"
+              echo "CODE_SIGN_IDENTITY = $SIGNING_IDENTITY"
+              echo "CODE_SIGN_IDENTITY[sdk=iphoneos*] = $SIGNING_IDENTITY"
+              echo "PROVISIONING_PROFILE_SPECIFIER = $PROFILE_UUID"
+            } >> ios/Flutter/Release.xcconfig
+            echo "--- ios/Flutter/Release.xcconfig ---"
+            cat ios/Flutter/Release.xcconfig
           else
             ARGS+=(
               -allowProvisioningUpdates
@@ -451,9 +464,7 @@ jobs:
             -exportPath "$RUNNER_TEMP/ipa"
             -exportOptionsPlist "$RUNNER_TEMP/export.plist"
           )
-          if [ "$SIGNING_MODE" = manual ]; then
-            EXPORT_ARGS+=(OTHER_CODE_SIGN_FLAGS="--keychain $SIGNING_KEYCHAIN")
-          else
+          if [ "$SIGNING_MODE" != manual ]; then
             EXPORT_ARGS+=(
               -allowProvisioningUpdates
               -authenticationKeyPath "$HOME/.appstoreconnect/private_keys/AuthKey_$KEY_ID.p8"

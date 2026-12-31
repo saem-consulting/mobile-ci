@@ -61,9 +61,17 @@ available, and sign manually with no call to Apple.**
 * **The archive is distribution-signed on the manual path** and development-signed on the
   automatic one. `Verify the IPA is distribution-signed` sits outside the branch precisely so
   both are held to the same end state.
-* **Pods and plugin frameworks are the risk.** `CODE_SIGN_IDENTITY` on the command line applies
-  to every target in the workspace. Xcode re-signs embedded frameworks with the app's identity,
-  so this is expected to be fine and is the first thing to read a failing log for.
+* **The signing settings go in `ios/Flutter/Release.xcconfig`, never on the command line.** An
+  `xcodebuild` setting applies to **every target in the graph**, and Flutter's Swift Package
+  Manager resource bundles — `wakelock_plus`, `package_info_plus`, `url_launcher_ios` — are not
+  signable products: *"does not support provisioning profiles"*. That xcconfig is the Runner
+  target's own base configuration and nothing else references it, so the settings reach the app
+  and no package. It also outranks the project-level `"iPhone Developer"` the stock template
+  sets, which is the setting that asked for a development certificate in the first place. Found
+  by a real build, on the first run after this ADR shipped.
+* **Proven on 2026-12-31**, pour-amour build 114: manually signed, distribution-verified,
+  `UPLOAD SUCCEEDED with no errors`, and **zero** `-allowProvisioningUpdates` in any executed
+  command.
 * **The `v1` tag has to move** for callers pinned to it to get this, which means every caller
   gets it at once. The secret-presence switch is what makes that safe.
 

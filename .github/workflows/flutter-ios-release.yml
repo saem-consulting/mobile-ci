@@ -246,6 +246,102 @@ jobs:
           grep -qE '^[0-9a-fA-F-]{36}$' <<< "$ISSUER_ID" \
             || { echo "::error::APP_STORE_CONNECT_ISSUER_ID should be a UUID from App Store Connect > Users and Access > Integrations, not the Team ID"; exit 1; }
 
+      # ADR-0068 (pour-amour). A runner's keychain is empty, so -allowProvisioningUpdates asks
+      # Apple for a NEW certificate on every run -- and Apple caps certificates per membership.
+      # The archive needs a development one and the export a distribution one, so the cap is hit
+      # twice per build and the whole path wedges permanently. Four consecutive pour-amour builds
+      # died on exactly that.
+      #
+      # So: if a certificate is stored, import it and sign MANUALLY, with no call to Apple at all.
+      # Driven by the presence of the secret rather than by an input, so the callers that have no
+      # certificate (sdhanbit-mobile, hancheck) keep today's automatic signing untouched.
+      - name: Import the signing assets
+        env:
+          CERT_P12: ${{ secrets.APPLE_DISTRIBUTION_CERT_P12 }}
+          CERT_PASSWORD: ${{ secrets.APPLE_DISTRIBUTION_CERT_PASSWORD }}
+          PROFILE: ${{ secrets.APPLE_PROVISIONING_PROFILE }}
+        run: |
+          if [ -z "$CERT_P12" ]; then
+            echo "No APPLE_DISTRIBUTION_CERT_P12: signing automatically, and Apple is asked to"
+            echo "mint the signing assets. See ADR-0068 for why that runs out."
+            echo "SIGNING_MODE=automatic" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          for v in CERT_PASSWORD PROFILE; do
+            if [ -z "${!v}" ]; then
+              echo "::error::APPLE_DISTRIBUTION_CERT_P12 is set but $v is not: manual signing needs all three"
+              exit 1
+            fi
+          done
+
+          CERT="$RUNNER_TEMP/signing.p12"
+          printf '%s' "$CERT_P12" | base64 --decode > "$CERT"
+          # A .p12 is DER; a base64 secret with stray whitespace decodes to something else
+          # entirely, and `security import` reports that as an unhelpful -25294.
+          file "$CERT" | grep -qi 'data\|PKCS' \
+            || { echo "::error::APPLE_DISTRIBUTION_CERT_P12 did not decode to a .p12: re-run 'base64 -i cert.p12'"; exit 1; }
+
+          # A keychain of its own, in RUNNER_TEMP, deleted by "Forget the signing assets". A
+          # signing identity left in the login keychain is the kind of thing that works until a
+          # runner is reused.
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          KEYCHAIN_PASSWORD=$(openssl rand -base64 24)
+          echo "::add-mask::$KEYCHAIN_PASSWORD"
+          echo "SIGNING_KEYCHAIN=$KEYCHAIN" >> "$GITHUB_ENV"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          # No auto-lock: an archive takes longer than the default timeout, and a keychain that
+          # relocks mid-build fails with a codesign error that names nothing.
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$CERT" -k "$KEYCHAIN" -P "$CERT_PASSWORD" \
+            -T /usr/bin/codesign -T /usr/bin/security -f pkcs12
+          rm -f "$CERT"
+          # Without this, codesign prompts for permission to use the key -- and a prompt on a
+          # headless runner is a hang, not an error.
+          security set-key-partition-list -S apple-tool:,apple:,codesign: \
+            -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" > /dev/null
+          # Prepend rather than replace: dropping the system keychain loses the Apple roots that
+          # chain the certificate, and the identity then does not appear at all.
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+
+          IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN" \
+            | sed -n 's/.*"\(Apple Distribution[^"]*\)".*/\1/p' | head -1)
+          [ -n "$IDENTITY" ] || {
+            echo "::error::No Apple Distribution identity in the imported .p12. Found:"
+            security find-identity -v -p codesigning "$KEYCHAIN"
+            exit 1
+          }
+          echo "Signing identity: $IDENTITY"
+          echo "SIGNING_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
+
+          PROFILE_FILE="$RUNNER_TEMP/profile.mobileprovision"
+          printf '%s' "$PROFILE" | base64 --decode > "$PROFILE_FILE"
+          # A .mobileprovision is CMS-signed; `security cms -D` is what unwraps it to the plist.
+          security cms -D -i "$PROFILE_FILE" > "$RUNNER_TEMP/profile.plist" 2>/dev/null \
+            || { echo "::error::APPLE_PROVISIONING_PROFILE did not decode to a provisioning profile"; exit 1; }
+          PROFILE_NAME=$(/usr/libexec/PlistBuddy -c 'Print :Name' "$RUNNER_TEMP/profile.plist")
+          PROFILE_UUID=$(/usr/libexec/PlistBuddy -c 'Print :UUID' "$RUNNER_TEMP/profile.plist")
+          APP_ID=$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:application-identifier' "$RUNNER_TEMP/profile.plist")
+          # application-identifier is TEAMID.bundle.id; the export plist wants the bundle id alone.
+          PROFILE_BUNDLE_ID=${APP_ID#*.}
+          EXPIRES=$(/usr/libexec/PlistBuddy -c 'Print :ExpirationDate' "$RUNNER_TEMP/profile.plist")
+          echo "Profile: $PROFILE_NAME ($PROFILE_UUID) for $PROFILE_BUNDLE_ID, expires $EXPIRES"
+          # Expiry is the failure this design trades for the certificate cap, so it is said out
+          # loud on every run rather than discovered as a red build in twelve months.
+          echo "::notice::Signing profile '$PROFILE_NAME' expires $EXPIRES"
+
+          # Xcode reads profiles from this directory, by UUID, and nowhere else.
+          PROFILES="$HOME/Library/MobileDevice/Provisioning Profiles"
+          mkdir -p "$PROFILES"
+          cp "$PROFILE_FILE" "$PROFILES/$PROFILE_UUID.mobileprovision"
+
+          {
+            echo "SIGNING_MODE=manual"
+            echo "PROFILE_NAME=$PROFILE_NAME"
+            echo "PROFILE_UUID=$PROFILE_UUID"
+            echo "PROFILE_BUNDLE_ID=$PROFILE_BUNDLE_ID"
+          } >> "$GITHUB_ENV"
+
       - name: Select Xcode
         run: |
           shopt -s nullglob
@@ -291,25 +387,51 @@ jobs:
         working-directory: ${{ inputs.app-dir }}
         run: flutter build ios --release --no-codesign --build-number="$BUILD_NUMBER"
 
+      # Manual signing archives for DISTRIBUTION directly, where the automatic path archives with
+      # a development identity and leaves the export to re-sign. Both end at the same .ipa, which
+      # "Verify the IPA is distribution-signed" checks either way. The settings are passed on the
+      # command line rather than committed to project.pbxproj, so a plain clone and `flutter run`
+      # are untouched for anyone without the profile.
       - name: Archive
         working-directory: ${{ inputs.app-dir }}
         run: |
-          xcodebuild archive \
-            -workspace ios/Runner.xcworkspace \
-            -scheme Runner \
-            -configuration Release \
-            -archivePath "$RUNNER_TEMP/Runner.xcarchive" \
-            -destination "generic/platform=iOS" \
-            -allowProvisioningUpdates \
-            -authenticationKeyPath "$HOME/.appstoreconnect/private_keys/AuthKey_$KEY_ID.p8" \
-            -authenticationKeyID "$KEY_ID" \
-            -authenticationKeyIssuerID "$ISSUER_ID" \
+          ARGS=(
+            -workspace ios/Runner.xcworkspace
+            -scheme Runner
+            -configuration Release
+            -archivePath "$RUNNER_TEMP/Runner.xcarchive"
+            -destination "generic/platform=iOS"
+          )
+          if [ "$SIGNING_MODE" = manual ]; then
+            ARGS+=(
+              CODE_SIGN_STYLE=Manual
+              CODE_SIGN_IDENTITY="$SIGNING_IDENTITY"
+              PROVISIONING_PROFILE_SPECIFIER="$PROFILE_UUID"
+              OTHER_CODE_SIGN_FLAGS="--keychain $SIGNING_KEYCHAIN"
+            )
+          else
+            ARGS+=(
+              -allowProvisioningUpdates
+              -authenticationKeyPath "$HOME/.appstoreconnect/private_keys/AuthKey_$KEY_ID.p8"
+              -authenticationKeyID "$KEY_ID"
+              -authenticationKeyIssuerID "$ISSUER_ID"
+            )
+          fi
+          xcodebuild archive "${ARGS[@]}" \
             DEVELOPMENT_TEAM="$TEAM_ID" \
             CURRENT_PROJECT_VERSION="$BUILD_NUMBER"
 
       - name: Export the IPA
         working-directory: ${{ inputs.app-dir }}
         run: |
+          if [ "$SIGNING_MODE" = manual ]; then
+            SIGNING_BLOCK="<key>signingStyle</key><string>manual</string>
+            <key>signingCertificate</key><string>$SIGNING_IDENTITY</string>
+            <key>provisioningProfiles</key>
+            <dict><key>$PROFILE_BUNDLE_ID</key><string>$PROFILE_NAME</string></dict>"
+          else
+            SIGNING_BLOCK="<key>signingStyle</key><string>automatic</string>"
+          fi
           cat > "$RUNNER_TEMP/export.plist" <<PLIST
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -317,24 +439,35 @@ jobs:
           <dict>
             <key>method</key><string>app-store-connect</string>
             <key>teamID</key><string>$TEAM_ID</string>
-            <key>signingStyle</key><string>automatic</string>
+            $SIGNING_BLOCK
             <key>uploadSymbols</key><true/>
             <key>destination</key><string>export</string>
           </dict>
           </plist>
           PLIST
-          xcodebuild -exportArchive \
-            -archivePath "$RUNNER_TEMP/Runner.xcarchive" \
-            -exportPath "$RUNNER_TEMP/ipa" \
-            -exportOptionsPlist "$RUNNER_TEMP/export.plist" \
-            -allowProvisioningUpdates \
-            -authenticationKeyPath "$HOME/.appstoreconnect/private_keys/AuthKey_$KEY_ID.p8" \
-            -authenticationKeyID "$KEY_ID" \
-            -authenticationKeyIssuerID "$ISSUER_ID"
+          plutil -lint "$RUNNER_TEMP/export.plist"
+          EXPORT_ARGS=(
+            -archivePath "$RUNNER_TEMP/Runner.xcarchive"
+            -exportPath "$RUNNER_TEMP/ipa"
+            -exportOptionsPlist "$RUNNER_TEMP/export.plist"
+          )
+          if [ "$SIGNING_MODE" = manual ]; then
+            EXPORT_ARGS+=(OTHER_CODE_SIGN_FLAGS="--keychain $SIGNING_KEYCHAIN")
+          else
+            EXPORT_ARGS+=(
+              -allowProvisioningUpdates
+              -authenticationKeyPath "$HOME/.appstoreconnect/private_keys/AuthKey_$KEY_ID.p8"
+              -authenticationKeyID "$KEY_ID"
+              -authenticationKeyIssuerID "$ISSUER_ID"
+            )
+          fi
+          xcodebuild -exportArchive "${EXPORT_ARGS[@]}"
 
-      # The .xcarchive is development-signed; only the export re-signs for distribution. A
-      # regression here would ship a build that is not distribution-signed, or -- where the app
-      # uses push -- one that silently cannot receive it.
+      # Signing automatically, the .xcarchive is development-signed and only the export re-signs
+      # for distribution; signing manually it is distribution-signed from the archive on. Both
+      # paths have to end here, which is why this check is outside the branch. A regression would
+      # ship a build that is not distribution-signed, or -- where the app uses push -- one that
+      # silently cannot receive it.
       - name: Verify the IPA is distribution-signed
         env:
           REQUIRE_PUSH: ${{ inputs.require-push-production }}
@@ -369,6 +502,18 @@ jobs:
       - name: Forget the key
         if: always()
         run: rm -f "$HOME/.appstoreconnect/private_keys/AuthKey_$KEY_ID.p8"
+
+      # Same reasoning as the key, and more pressing: this one is a private signing key.
+      - name: Forget the signing assets
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/signing.p12" "$RUNNER_TEMP/profile.plist" "$RUNNER_TEMP/profile.mobileprovision"
+          if [ -n "${PROFILE_UUID:-}" ]; then
+            rm -f "$HOME/Library/MobileDevice/Provisioning Profiles/$PROFILE_UUID.mobileprovision"
+          fi
+          if [ -n "${SIGNING_KEYCHAIN:-}" ] && [ -f "$SIGNING_KEYCHAIN" ]; then
+            security delete-keychain "$SIGNING_KEYCHAIN" || true
+          fi
 
       - name: Summary
         if: always()

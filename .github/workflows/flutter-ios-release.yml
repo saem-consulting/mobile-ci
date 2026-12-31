@@ -415,13 +415,21 @@ jobs:
             {
               echo ""
               echo "// Added by flutter-ios-release.yml for this build only; see ADR-0002."
-              echo "CODE_SIGN_STYLE = Manual"
               echo "CODE_SIGN_IDENTITY = $SIGNING_IDENTITY"
               echo "CODE_SIGN_IDENTITY[sdk=iphoneos*] = $SIGNING_IDENTITY"
               echo "PROVISIONING_PROFILE_SPECIFIER = $PROFILE_UUID"
             } >> ios/Flutter/Release.xcconfig
             echo "--- ios/Flutter/Release.xcconfig ---"
             cat ios/Flutter/Release.xcconfig
+            # CODE_SIGN_STYLE is the ONE setting that has to go on the command line. A target's
+            # own build settings outrank its xcconfig, and a Flutter project may carry an explicit
+            # CODE_SIGN_STYLE = Automatic on the Runner target (sdhanbit-mobile does; pour-amour
+            # does not) -- which would beat a Manual written into the xcconfig and leave Xcode
+            # with "conflicting provisioning settings": a manual profile on an automatically
+            # signed target. Only the command line outranks it. It is safe to apply globally
+            # because a resource bundle needs no profile; it was PROVISIONING_PROFILE_SPECIFIER,
+            # not this, that the SPM bundles rejected.
+            ARGS+=(CODE_SIGN_STYLE=Manual)
           else
             ARGS+=(
               -allowProvisioningUpdates
